@@ -1,0 +1,462 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+    #define _WIN32_WINNT 0x0600
+    #include <winsock2.h>
+    #include <windows.h>
+    #pragma comment(lib, "ws2_32.lib")
+    typedef int socklen_t;
+    #define PATH_SEP '\\'
+#else
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <unistd.h>
+    #include <dirent.h>
+    #include <sys/stat.h>
+    #define closesocket close
+    #define PATH_SEP '/'
+#endif
+
+#define PORT    8080
+#define BUFSIZE 8192
+
+int doc_request(int client, char *buf, int buflen) {
+    int total = 0;
+    while (total < buflen - 1) {
+        int n = recv(client, buf + total, buflen - 1 - total, 0);
+        if (n <= 0) return -1;
+        total += n;
+        buf[total] = '\0';
+        if (strstr(buf, "\r\n\r\n")) break;
+    }
+    return total;
+}
+
+void url_decode(char *dst, const char *src, int dlen) {
+    int i = 0, j = 0;
+    while (src[i] && j < dlen - 1) {
+        if (src[i] == '%' && src[i+1] && src[i+2]) {
+            char hex[3] = { src[i+1], src[i+2], '\0' };
+            dst[j++] = (char)strtol(hex, NULL, 16);
+            i += 3;
+        } else if (src[i] == '+') {
+            dst[j++] = ' '; i++;
+        } else {
+            dst[j++] = src[i++];
+        }
+    }
+    dst[j] = '\0';
+}
+
+void url_encode(char *dst, const char *src, int dlen) {
+    int j = 0;
+    for (int i = 0; src[i] && j < dlen - 4; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+            dst[j++] = (char)c;
+        } else {
+            j += snprintf(dst + j, dlen - j, "%%%02X", c);
+        }
+    }
+    dst[j] = '\0';
+}
+
+const char *mime_type(const char *filename) {
+    const char *dot = strrchr(filename, '.');
+    if (!dot) return "application/octet-stream";
+    dot++;
+    if (_stricmp(dot,"html")==0||_stricmp(dot,"htm")==0) return "text/html; charset=UTF-8";
+    if (_stricmp(dot,"txt")==0)  return "text/plain; charset=UTF-8";
+    if (_stricmp(dot,"css")==0)  return "text/css";
+    if (_stricmp(dot,"js")==0)   return "application/javascript";
+    if (_stricmp(dot,"json")==0) return "application/json";
+    if (_stricmp(dot,"xml")==0)  return "text/xml";
+    if (_stricmp(dot,"c")==0||_stricmp(dot,"h")==0||
+        _stricmp(dot,"cpp")==0||_stricmp(dot,"py")==0||
+        _stricmp(dot,"java")==0) return "text/plain; charset=UTF-8";
+    if (_stricmp(dot,"png")==0)  return "image/png";
+    if (_stricmp(dot,"jpg")==0||_stricmp(dot,"jpeg")==0) return "image/jpeg";
+    if (_stricmp(dot,"gif")==0)  return "image/gif";
+    if (_stricmp(dot,"bmp")==0)  return "image/bmp";
+    if (_stricmp(dot,"ico")==0)  return "image/x-icon";
+    if (_stricmp(dot,"svg")==0)  return "image/svg+xml";
+    if (_stricmp(dot,"webp")==0) return "image/webp";
+    if (_stricmp(dot,"mp3")==0)  return "audio/mpeg";
+    if (_stricmp(dot,"wav")==0)  return "audio/wav";
+    if (_stricmp(dot,"ogg")==0)  return "audio/ogg";
+    if (_stricmp(dot,"flac")==0) return "audio/flac";
+    if (_stricmp(dot,"aac")==0)  return "audio/aac";
+    if (_stricmp(dot,"mp4")==0)  return "video/mp4";
+    if (_stricmp(dot,"webm")==0) return "video/webm";
+    if (_stricmp(dot,"avi")==0)  return "video/x-msvideo";
+    if (_stricmp(dot,"mkv")==0)  return "video/x-matroska";
+    if (_stricmp(dot,"mov")==0)  return "video/quicktime";
+    if (_stricmp(dot,"ogv")==0)  return "video/ogg";
+    if (_stricmp(dot,"pdf")==0)  return "application/pdf";
+    return "application/octet-stream";
+}
+
+int is_supported(const char *filename) {
+    const char *m = mime_type(filename);
+    return (strncmp(m,"text/",5)==0   ||
+            strncmp(m,"image/",6)==0  ||
+            strncmp(m,"audio/",6)==0  ||
+            strncmp(m,"video/",6)==0  ||
+            strcmp(m,"application/pdf")==0 ||
+            strcmp(m,"application/javascript")==0 ||
+            strcmp(m,"application/json")==0);
+}
+
+void send_header(int client, int code, const char *code_str,
+                 const char *mime, long long clen) {
+    char hdr[256];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %lld\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        code, code_str, mime, clen);
+    send(client, hdr, n, 0);
+}
+
+void send_error(int client, int code, const char *msg) {
+    const char *style =
+        "<style>"
+        "body{font-family:monospace;margin:40px;}"
+        "p{font-size:1.1em;}"
+        "a{color:#000;}"
+        "</style>";
+    char body[512];
+    int blen = snprintf(body, sizeof(body),
+        "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">%s</head>"
+        "<body><p>%d - %s</p>"
+        "<p><a href=\"/\">&larr; Quay lai trang chu</a></p>"
+        "</body></html>",
+        style, code, msg);
+    send_header(client, code, msg, "text/html; charset=UTF-8", blen);
+    send(client, body, blen, 0);
+}
+
+void url_path_to_fs(const char *url_path, char *fs_path, int fs_len) {
+    char decoded[1024];
+    url_decode(decoded, url_path, sizeof(decoded));
+
+    char cwd[512];
+#ifdef _WIN32
+    GetCurrentDirectoryA(sizeof(cwd), cwd);
+#else
+    getcwd(cwd, sizeof(cwd));
+#endif
+
+    snprintf(fs_path, fs_len, "%s", cwd);
+    int cl = (int)strlen(fs_path);
+    int di = 0;
+    while (decoded[di] && cl < fs_len - 2) {
+        char c = decoded[di++];
+        if (c == '/') c = PATH_SEP;
+        fs_path[cl++] = c;
+    }
+    fs_path[cl] = '\0';
+
+    int flen = (int)strlen(fs_path);
+    if (flen > 1 && fs_path[flen-1] == PATH_SEP)
+        fs_path[flen-1] = '\0';
+}
+
+void handle_directory(int client, const char *url_path, const char *fs_path) {
+#define HTML_MAX (1024*1024)
+    char *html = (char*)malloc(HTML_MAX);
+    if (!html) { send_error(client, 500, "Internal Server Error"); return; }
+
+    char base_url[512];
+    int ulen = (int)strlen(url_path);
+    if (ulen == 0 || url_path[ulen-1] != '/')
+        snprintf(base_url, sizeof(base_url), "%s/", url_path);
+    else
+        snprintf(base_url, sizeof(base_url), "%s", url_path);
+
+    const char *style =
+        "<style>"
+        "body{font-family:monospace;margin:40px;}"
+        "h2{border-bottom:1px solid #000;padding-bottom:4px;}"
+        "ul{list-style:none;padding:0;}"
+        "li{margin:4px 0;}"
+        "a{color:#000;text-decoration:none;}"
+        "a:hover{text-decoration:underline;}"
+        "hr{border:none;border-top:1px solid #ccc;margin:24px 0;}"
+        "</style>";
+
+    int pos = snprintf(html, HTML_MAX,
+        "<!DOCTYPE html><html><head>"
+        "<meta charset=\"UTF-8\">"
+        "<title>Thu muc: %s</title>"
+        "%s"
+        "</head><body>"
+        "<h2>Thu muc: %s</h2>",
+        url_path, style, url_path);
+
+    if (strcmp(url_path, "/") != 0 && strcmp(url_path, "") != 0) {
+        char parent[512];
+        snprintf(parent, sizeof(parent), "%s", base_url);
+        int plen = (int)strlen(parent);
+        if (plen > 1 && parent[plen-1] == '/') parent[--plen] = '\0';
+        char *last_slash = strrchr(parent, '/');
+        if (last_slash) *(last_slash + 1) = '\0';
+        pos += snprintf(html + pos, HTML_MAX - pos,
+            "<p><a href=\"%s\">&larr; Thu muc cha</a></p><hr>",
+            parent[0] ? parent : "/");
+    }
+
+    pos += snprintf(html + pos, HTML_MAX - pos, "<ul>");
+
+#ifdef _WIN32
+    char search[512];
+    snprintf(search, sizeof(search), "%s\\*", fs_path);
+
+    WIN32_FIND_DATAA fdata;
+    HANDLE hFind;
+
+    for (int pass = 0; pass < 2; pass++) {
+        hFind = FindFirstFileA(search, &fdata);
+        if (hFind == INVALID_HANDLE_VALUE) break;
+
+        do {
+            if (strcmp(fdata.cFileName, ".") == 0 ||
+                strcmp(fdata.cFileName, "..") == 0) continue;
+
+            int is_dir = (fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (pass == 0 && !is_dir) continue;
+            if (pass == 1 &&  is_dir) continue;
+            if (!is_dir && !is_supported(fdata.cFileName)) continue;
+
+            char item_url_raw[512];
+            snprintf(item_url_raw, sizeof(item_url_raw), "%s%s%s",
+                     base_url, fdata.cFileName, is_dir ? "/" : "");
+
+            char item_url[1024];
+            url_encode(item_url, item_url_raw, sizeof(item_url));
+
+            if (is_dir) {
+                pos += snprintf(html + pos, HTML_MAX - pos,
+                    "<li><a href=\"%s\"><b>%s/</b></a></li>",
+                    item_url, fdata.cFileName);
+            } else {
+                pos += snprintf(html + pos, HTML_MAX - pos,
+                    "<li><a href=\"%s\"><i>%s</i></a></li>",
+                    item_url, fdata.cFileName);
+            }
+
+            if (pos >= HTML_MAX - 256) break;
+        } while (FindNextFileA(hFind, &fdata));
+
+        FindClose(hFind);
+    }
+#else
+    DIR *dp = opendir(fs_path);
+    if (!dp) { free(html); send_error(client, 404, "Not Found"); return; }
+
+    struct dirent *entry;
+    for (int pass = 0; pass < 2; pass++) {
+        rewinddir(dp);
+        while ((entry = readdir(dp)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 ||
+                strcmp(entry->d_name, "..") == 0) continue;
+
+            char full[1024];
+            snprintf(full, sizeof(full), "%s/%s", fs_path, entry->d_name);
+
+            struct stat st;
+            if (stat(full, &st) < 0) continue;
+            int is_dir = S_ISDIR(st.st_mode);
+
+            if (pass == 0 && !is_dir) continue;
+            if (pass == 1 &&  is_dir) continue;
+            if (!is_dir && !is_supported(entry->d_name)) continue;
+
+            char item_url_raw[512];
+            snprintf(item_url_raw, sizeof(item_url_raw), "%s%s%s",
+                     base_url, entry->d_name, is_dir ? "/" : "");
+
+            char item_url[1024];
+            url_encode(item_url, item_url_raw, sizeof(item_url));
+
+            if (is_dir) {
+                pos += snprintf(html + pos, HTML_MAX - pos,
+                    "<li><a href=\"%s\"><b>%s/</b></a></li>",
+                    item_url, entry->d_name);
+            } else {
+                pos += snprintf(html + pos, HTML_MAX - pos,
+                    "<li><a href=\"%s\"><i>%s</i></a></li>",
+                    item_url, entry->d_name);
+            }
+            if (pos >= HTML_MAX - 256) break;
+        }
+    }
+    closedir(dp);
+#endif
+
+    pos += snprintf(html + pos, HTML_MAX - pos, "</ul></body></html>");
+
+    send_header(client, 200, "OK", "text/html; charset=UTF-8", pos);
+    send(client, html, pos, 0);
+    free(html);
+}
+
+void handle_file(int client, const char *fs_path) {
+    if (!is_supported(fs_path)) {
+        send_error(client, 403, "Dinh dang file khong duoc ho tro");
+        return;
+    }
+
+    FILE *fp = fopen(fs_path, "rb");
+    if (!fp) {
+        send_error(client, 404, "Khong tim thay file");
+        return;
+    }
+
+    fseek(fp, 0, SEEK_END);
+    long long fsize = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+
+    send_header(client, 200, "OK", mime_type(fs_path), fsize);
+
+    char chunk[65536];
+    size_t nr;
+    while ((nr = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+        int sent = 0;
+        while (sent < (int)nr) {
+            int s = send(client, chunk + sent, (int)nr - sent, 0);
+            if (s <= 0) goto done;
+            sent += s;
+        }
+    }
+done:
+    fclose(fp);
+}
+
+void xu_ly_client(int client) {
+    char buf[BUFSIZE];
+    int ret = doc_request(client, buf, sizeof(buf));
+    if (ret <= 0) return;
+
+    char method[8] = "", raw_path[1024] = "";
+    sscanf(buf, "%7s %1023s", method, raw_path);
+
+    if (strcmp(method, "GET") != 0) {
+        send_error(client, 405, "Method Not Allowed");
+        return;
+    }
+
+    char url_path[1024];
+    char *q = strchr(raw_path, '?');
+    if (q) {
+        int pl = (int)(q - raw_path);
+        if (pl >= (int)sizeof(url_path)) pl = (int)sizeof(url_path) - 1;
+        strncpy(url_path, raw_path, pl);
+        url_path[pl] = '\0';
+    } else {
+        strncpy(url_path, raw_path, sizeof(url_path) - 1);
+        url_path[sizeof(url_path) - 1] = '\0';
+    }
+
+    if (strstr(url_path, "..")) {
+        send_error(client, 403, "Forbidden");
+        return;
+    }
+
+    char fs_path[1024];
+    url_path_to_fs(url_path, fs_path, sizeof(fs_path));
+
+    printf("[%s] %s\n", method, url_path);
+
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(fs_path);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        send_error(client, 404, "Khong tim thay");
+        return;
+    }
+    int is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    if (stat(fs_path, &st) < 0) {
+        send_error(client, 404, "Khong tim thay");
+        return;
+    }
+    int is_dir = S_ISDIR(st.st_mode);
+#endif
+
+    if (is_dir) {
+        int ulen = (int)strlen(url_path);
+        if (ulen > 0 && url_path[ulen-1] != '/') {
+            char redir[1100];
+            int rlen = snprintf(redir, sizeof(redir),
+                "HTTP/1.1 301 Moved Permanently\r\n"
+                "Location: %s/\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n"
+                "\r\n", url_path);
+            send(client, redir, rlen, 0);
+            return;
+        }
+        handle_directory(client, url_path, fs_path);
+    } else {
+        handle_file(client, fs_path);
+    }
+}
+
+int main(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "WSAStartup that bai\n");
+        return 1;
+    }
+#endif
+
+    int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener < 0) { perror("socket"); return 1; }
+
+    int opt = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port        = htons(PORT);
+
+    if (bind(listener, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("bind"); return 1;
+    }
+    if (listen(listener, 10) < 0) {
+        perror("listen"); return 1;
+    }
+
+    char cwd[512];
+#ifdef _WIN32
+    GetCurrentDirectoryA(sizeof(cwd), cwd);
+#else
+    getcwd(cwd, sizeof(cwd));
+#endif
+
+    printf("HTTP File Server dang chay tai cong %d\n", PORT);
+    printf("Thu muc goc: %s\n", cwd);
+    printf("Thu: http://localhost:%d/\n\n", PORT);
+
+    while (1) {
+        int client = accept(listener, NULL, NULL);
+        if (client < 0) { perror("accept"); continue; }
+        xu_ly_client(client);
+        closesocket(client);
+    }
+
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 0;
+}
