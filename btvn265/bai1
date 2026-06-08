@@ -1,0 +1,309 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+    #include <winsock2.h>
+    #pragma comment(lib, "ws2_32.lib")
+    typedef int socklen_t;
+#else
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <unistd.h>
+    #define closesocket close
+#endif
+
+#define PORT     8080
+#define BUFSIZE  8192
+
+int doc_request(int client, char *buf, int buflen) {
+    int total = 0;
+    while (total < buflen - 1) {
+        int n = recv(client, buf + total, buflen - 1 - total, 0);
+        if (n <= 0) return -1;
+        total += n;
+        buf[total] = '\0';
+        if (strstr(buf, "\r\n\r\n")) break;
+    }
+
+    char *header_end = strstr(buf, "\r\n\r\n");
+    if (!header_end) return total;
+
+    char *body_start = header_end + 4;
+    int header_len   = (int)(body_start - buf);
+    int body_already = total - header_len;
+
+    if (strncmp(buf, "POST", 4) == 0) {
+        char *cl = strstr(buf, "Content-Length:");
+        if (!cl) cl = strstr(buf, "content-length:");
+        if (cl) {
+            int content_len = atoi(cl + 15);
+            if (content_len > 0 && content_len < buflen - header_len - 1) {
+                int need = content_len - body_already;
+                while (need > 0 && total < buflen - 1) {
+                    int space = buflen - 1 - total;
+                    int to_read = (need < space) ? need : space;
+                    int n = recv(client, buf + total, to_read, 0);
+                    if (n <= 0) break;
+                    total += n;
+                    buf[total] = '\0';
+                    need -= n;
+                }
+            }
+        }
+    }
+    return total;
+}
+
+void url_decode(char *dst, const char *src, int dlen) {
+    int i = 0, j = 0;
+    while (src[i] && j < dlen - 1) {
+        if (src[i] == '%' && src[i+1] && src[i+2]) {
+            char hex[3] = { src[i+1], src[i+2], '\0' };
+            dst[j++] = (char)strtol(hex, NULL, 16);
+            i += 3;
+        } else if (src[i] == '+') {
+            dst[j++] = ' '; i++;
+        } else {
+            dst[j++] = src[i++];
+        }
+    }
+    dst[j] = '\0';
+}
+
+void get_param(const char *query, const char *key, char *val, int vlen) {
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "%s=", key);
+    int plen = (int)strlen(pattern);
+    const char *p = query;
+
+    while (p) {
+        const char *found = strstr(p, pattern);
+        if (!found) { val[0] = '\0'; return; }
+
+        if (found == query || *(found - 1) == '&') {
+            const char *v = found + plen;
+            char raw[1024];
+            int i = 0;
+            while (*v && *v != '&' && i < (int)sizeof(raw) - 1)
+                raw[i++] = *v++;
+            raw[i] = '\0';
+
+            char decoded[1024];
+            url_decode(decoded, raw, sizeof(decoded));
+            strncpy(val, decoded, vlen - 1);
+            val[vlen - 1] = '\0';
+            return;
+        }
+        p = found + 1;
+    }
+    val[0] = '\0';
+}
+
+void xu_ly_tinh_toan(int client, const char *query, const char *method) {
+    char sa[64] = "", sb[64] = "", sop[8] = "";
+    get_param(query, "a",  sa,  sizeof(sa));
+    get_param(query, "b",  sb,  sizeof(sb));
+    get_param(query, "op", sop, sizeof(sop));
+    /* Dau '+' trong URL GET bi decode thanh space -> phuc hoi lai */
+    if (sop[0] == ' ' && sop[1] == '\0') sop[0] = '+';
+
+    char body[1024];
+    int  blen;
+
+    const char *style =
+        "<style>"
+        "body{font-family:monospace;margin:40px;}"
+        "p{font-size:1.1em;}"
+        "a{color:#000;}"
+        "</style>";
+
+    if (sa[0] == '\0' || sb[0] == '\0' || sop[0] == '\0') {
+        blen = snprintf(body, sizeof(body),
+            "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">%s</head><body>"
+            "<p>Loi: Thieu tham so a, b hoac op.</p>"
+            "<p><a href=\"/\">&larr; Quay lai</a></p>"
+            "</body></html>", style);
+    } else {
+        double a = atof(sa), b = atof(sb), kq = 0;
+        int loi = 0;
+
+        if      (strcmp(sop, "+") == 0) kq = a + b;
+        else if (strcmp(sop, "-") == 0) kq = a - b;
+        else if (strcmp(sop, "*") == 0) kq = a * b;
+        else if (strcmp(sop, "/") == 0) {
+            if (b == 0.0) loi = 1; else kq = a / b;
+        } else {
+            loi = 1;
+        }
+
+        if (loi) {
+            blen = snprintf(body, sizeof(body),
+                "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">%s</head><body>"
+                "<p>Loi: Toan tu khong hop le hoac chia cho 0.</p>"
+                "<p><a href=\"/\">&larr; Quay lai</a></p>"
+                "</body></html>", style);
+        } else {
+            char fa[32], fb[32], fkq[32];
+            snprintf(fa,  sizeof(fa),  "%g", a);
+            snprintf(fb,  sizeof(fb),  "%g", b);
+            snprintf(fkq, sizeof(fkq), "%g", kq);
+
+            blen = snprintf(body, sizeof(body),
+                "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">%s</head><body>"
+                "<p>[%s] %s %s %s = %s</p>"
+                "<p><a href=\"/\">&larr; Quay lai</a></p>"
+                "</body></html>",
+                style, method, fa, sop, fb, fkq);
+        }
+    }
+
+    if (blen >= (int)sizeof(body)) blen = (int)sizeof(body) - 1;
+
+    char header[256];
+    int hlen = snprintf(header, sizeof(header),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=UTF-8\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: close\r\n"
+        "\r\n", blen);
+    send(client, header, hlen, 0);
+    send(client, body,   blen, 0);
+}
+
+void xu_ly_client(int client) {
+    char buf[BUFSIZE];
+    int ret = doc_request(client, buf, sizeof(buf));
+    if (ret <= 0) return;
+
+    char method[8] = "", fullpath[512] = "";
+    sscanf(buf, "%7s %511s", method, fullpath);
+
+    char path[256] = "", query[1024] = "";
+    char *q = strchr(fullpath, '?');
+    if (q) {
+        int pl = (int)(q - fullpath);
+        if (pl >= (int)sizeof(path)) pl = (int)sizeof(path) - 1;
+        strncpy(path, fullpath, pl); path[pl] = '\0';
+        strncpy(query, q + 1, sizeof(query) - 1);
+        query[sizeof(query) - 1] = '\0';
+    } else {
+        strncpy(path, fullpath, sizeof(path) - 1);
+        path[sizeof(path) - 1] = '\0';
+    }
+
+    /* Trang chu: form GET + form POST */
+    if (strcmp(path, "/") == 0 || strcmp(path, "") == 0) {
+        const char *body =
+            "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">"
+            "<title>May tinh</title>"
+            "<style>"
+            "body{font-family:monospace;margin:40px;}"
+            "h2{border-bottom:1px solid #000;padding-bottom:4px;}"
+            "input,select{border:1px solid #000;padding:2px 4px;}"
+            "button{border:1px solid #000;padding:2px 8px;cursor:pointer;background:#fff;}"
+            "hr{border:none;border-top:1px solid #ccc;margin:24px 0;}"
+            "</style></head><body>"
+            "<h2>May tinh (GET)</h2>"
+            "<form method=\"GET\" action=\"/calc\">"
+            "a: <input name=\"a\" size=\"6\"> &nbsp;"
+            "op: <select name=\"op\">"
+            "<option value=\"+\">+</option>"
+            "<option value=\"-\">-</option>"
+            "<option value=\"*\">*</option>"
+            "<option value=\"/\">/</option>"
+            "</select> &nbsp;"
+            "b: <input name=\"b\" size=\"6\"> &nbsp;"
+            "<button type=\"submit\">Tinh</button>"
+            "</form>"
+            "<hr>"
+            "<h2>May tinh (POST)</h2>"
+            "<form method=\"POST\" action=\"/calc\">"
+            "a: <input name=\"a\" size=\"6\"> &nbsp;"
+            "op: <select name=\"op\">"
+            "<option value=\"+\">+</option>"
+            "<option value=\"-\">-</option>"
+            "<option value=\"*\">*</option>"
+            "<option value=\"/\">/</option>"
+            "</select> &nbsp;"
+            "b: <input name=\"b\" size=\"6\"> &nbsp;"
+            "<button type=\"submit\">Tinh</button>"
+            "</form>"
+            "</body></html>";
+        char hdr[128];
+        int blen = (int)strlen(body);
+        int hlen = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/html; charset=UTF-8\r\n"
+            "Content-Length: %d\r\n"
+            "Connection: close\r\n"
+            "\r\n", blen);
+        send(client, hdr,  hlen, 0);
+        send(client, body, blen, 0);
+        return;
+    }
+
+    if (strcmp(path, "/calc") == 0) {
+        if (strcmp(method, "GET") == 0) {
+            xu_ly_tinh_toan(client, query, "GET");
+            return;
+        }
+        if (strcmp(method, "POST") == 0) {
+            char body_data[BUFSIZE] = "";
+            char *body_start = strstr(buf, "\r\n\r\n");
+            if (body_start) {
+                strncpy(body_data, body_start + 4, sizeof(body_data) - 1);
+                body_data[sizeof(body_data) - 1] = '\0';
+            }
+            xu_ly_tinh_toan(client, body_data, "POST");
+            return;
+        }
+    }
+
+    const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    send(client, nf, (int)strlen(nf), 0);
+}
+
+int main(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "WSAStartup that bai\n");
+        return 1;
+    }
+#endif
+
+    int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener < 0) { perror("socket"); return 1; }
+
+    int opt = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port        = htons(PORT);
+
+    if (bind(listener, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("bind"); return 1;
+    }
+    if (listen(listener, 10) < 0) {
+        perror("listen"); return 1;
+    }
+
+    printf("HTTP Server dang chay tai cong %d\n", PORT);
+    printf("Thu: http://localhost:%d/calc?a=10&b=3&op=+\n\n", PORT);
+
+    while (1) {
+        int client = accept(listener, NULL, NULL);
+        if (client < 0) { perror("accept"); continue; }
+        xu_ly_client(client);
+        closesocket(client);
+    }
+
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 0;
+}
