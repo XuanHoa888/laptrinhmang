@@ -1,0 +1,146 @@
+#ifdef _WIN32
+    #define _WIN32_WINNT 0x0601
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+    #pragma comment(lib, "ws2_32.lib")
+    typedef int socklen_t;
+    #define CLOSESOCK(s) closesocket(s)
+#else
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <arpa/inet.h>
+    #include <netdb.h>
+    #include <unistd.h>
+    #define CLOSESOCK(s) close(s)
+    typedef int SOCKET;
+    #define INVALID_SOCKET (-1)
+    #define SOCKET_ERROR   (-1)
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#define FTP_HOST  "lebavui.io.vn"
+#define FTP_PORT  21
+#define FTP_USER  "user_20225319"
+#define FTP_PASS  "531907"
+#define BUFSIZE   8192
+
+static SOCKET ctrl_sock = INVALID_SOCKET;
+
+static int ftp_read_response(char *out_buf, int out_len) {
+    int total_bytes = 0;
+    char c;
+    while (total_bytes < out_len - 1) {
+        if (recv(ctrl_sock, &c, 1, 0) <= 0) return -1;
+        if (out_buf) out_buf[total_bytes++] = c;
+        if (c == '\n' && total_bytes >= 4) {
+            int i = total_bytes - 2;
+            if (i >= 0 && out_buf[i] == '\r') i--;
+            while (i >= 0 && out_buf[i] != '\n') i--;
+            i++;
+            if (isdigit((unsigned char)out_buf[i]) && isdigit((unsigned char)out_buf[i+1]) && 
+                isdigit((unsigned char)out_buf[i+2]) && out_buf[i+3] == ' ') {
+                if (out_buf) out_buf[total_bytes] = '\0';
+                return atoi(out_buf + i);
+            }
+        }
+    }
+    return -1;
+}
+
+static int ftp_cmd(const char *cmd) {
+    char line[1024];
+    snprintf(line, sizeof(line), "%s\r\n", cmd);
+    if (send(ctrl_sock, line, (int)strlen(line), 0) == SOCKET_ERROR) return -1;
+    static char resp[BUFSIZE];
+    return ftp_read_response(resp, sizeof(resp));
+}
+
+static SOCKET ftp_pasv(void) {
+    char resp[BUFSIZE];
+    if (send(ctrl_sock, "PASV\r\n", 6, 0) == SOCKET_ERROR) return INVALID_SOCKET;
+    if (ftp_read_response(resp, sizeof(resp)) != 227) return INVALID_SOCKET;
+    int h1, h2, h3, h4, p1, p2;
+    char *lp = strchr(resp, '(');
+    if (!lp || sscanf(lp, "(%d,%d,%d,%d,%d,%d)", &h1, &h2, &h3, &h4, &p1, &p2) != 6) return INVALID_SOCKET;
+    char ip[32]; snprintf(ip, sizeof(ip), "%d.%d.%d.%d", h1, h2, h3, h4);
+    struct sockaddr_in da; memset(&da, 0, sizeof(da));
+    da.sin_family = AF_INET; da.sin_port = htons((unsigned short)(p1 * 256 + p2)); da.sin_addr.s_addr = inet_addr(ip);
+    SOCKET ds = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ds != INVALID_SOCKET && connect(ds, (struct sockaddr*)&da, sizeof(da)) == SOCKET_ERROR) {
+        CLOSESOCK(ds); ds = INVALID_SOCKET;
+    }
+    return ds;
+}
+
+int main(void) {
+#ifdef _WIN32
+    WSADATA wsa; if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+#endif
+    struct hostent *he = gethostbyname(FTP_HOST); if (!he) return 1;
+    ctrl_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in srv; memset(&srv, 0, sizeof(srv)); srv.sin_family = AF_INET; srv.sin_port = htons(FTP_PORT);
+    memcpy(&srv.sin_addr, he->h_addr_list[0], he->h_length);
+    if (connect(ctrl_sock, (struct sockaddr*)&srv, sizeof(srv)) == SOCKET_ERROR) return 1;
+    
+    char buf[BUFSIZE];
+    if (ftp_read_response(buf, sizeof(buf)) != 220) goto cleanup;
+    
+    char user_cmd[256], pass_cmd[256];
+    snprintf(user_cmd, sizeof(user_cmd), "USER %s", FTP_USER);
+    snprintf(pass_cmd, sizeof(pass_cmd), "PASS %s", FTP_PASS);
+    if (ftp_cmd(user_cmd) != 331 || ftp_cmd(pass_cmd) != 230) goto cleanup;
+    ftp_cmd("TYPE I");
+
+    SOCKET ds = ftp_pasv(); if (ds == INVALID_SOCKET || ftp_cmd("LIST") != 150) goto cleanup;
+    char listing[BUFSIZE * 2]; int pos = 0, n;
+    while ((n = recv(ds, listing + pos, (int)sizeof(listing) - pos - 1, 0)) > 0) pos += n;
+    listing[pos] = '\0'; CLOSESOCK(ds); ftp_read_response(buf, sizeof(buf));
+
+    char question_name[256] = {0}; char *q = strstr(listing, "question_"); if (!q) goto cleanup;
+    char *end = q; while (*end && *end != '\r' && *end != '\n' && *end != ' ') end++;
+    strncpy(question_name, q, end - q);
+
+    ds = ftp_pasv(); if (ds == INVALID_SOCKET) goto cleanup;
+    char retr_cmd[256]; snprintf(retr_cmd, sizeof(retr_cmd), "RETR %s", question_name);
+    if (ftp_cmd(retr_cmd) != 150) { CLOSESOCK(ds); goto cleanup; }
+    char content[256]; int nr = recv(ds, content, sizeof(content) - 1, 0); if (nr < 0) nr = 0;
+    content[nr] = '\0'; CLOSESOCK(ds); ftp_read_response(buf, sizeof(buf));
+    while (nr > 0 && (content[nr-1] == '\n' || content[nr-1] == '\r')) content[--nr] = '\0';
+
+    // [MỚI] Ghi file question cục bộ xuống máy
+    FILE *f_q = fopen(question_name, "wb");
+    if (f_q) { fwrite(content, 1, nr, f_q); fclose(f_q); }
+
+    char reversed[256]; for (int i = 0; i < nr; i++) reversed[i] = content[nr - 1 - i];
+    reversed[nr] = '\0';
+
+    char answer_name[256]; snprintf(answer_name, sizeof(answer_name), "answer%s", question_name + strlen("question"));
+    
+    // [MỚI] Ghi file answer cục bộ xuống máy
+    FILE *f_a = fopen(answer_name, "wb");
+    if (f_a) { fwrite(reversed, 1, nr, f_a); fclose(f_a); }
+
+    ds = ftp_pasv(); if (ds == INVALID_SOCKET) goto cleanup;
+    char stor_cmd[256]; snprintf(stor_cmd, sizeof(stor_cmd), "STOR %s", answer_name);
+    if (ftp_cmd(stor_cmd) != 150) { CLOSESOCK(ds); goto cleanup; }
+    send(ds, reversed, strlen(reversed), 0); CLOSESOCK(ds);
+    
+    if (ftp_read_response(buf, sizeof(buf)) == 226) {
+        printf("MSSV: %s\n", FTP_USER + 5);
+        printf("-> File tim thay: %s\n", question_name);
+        printf("-> Chuoi goc: %s\n", content);
+        printf("-> Chuoi dao: %s\n", reversed);
+        printf("-> Upload file: %s (Thanh cong)\n", answer_name);
+    }
+
+cleanup:
+    if (ctrl_sock != INVALID_SOCKET) { ftp_cmd("QUIT"); CLOSESOCK(ctrl_sock); }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 0;
+}
