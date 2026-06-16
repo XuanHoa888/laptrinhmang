@@ -1,0 +1,395 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <sys/select.h>
+#include <ctype.h>
+
+#define PORT 9000
+#define MAX_CLIENTS 64
+#define BUFFER_SIZE 2048
+
+typedef struct {
+    int fd;
+    char nickname[50];
+    int is_joined;       
+    char rx_buf[BUFFER_SIZE]; 
+    int rx_len;          
+} ClientInfo;
+
+ClientInfo clients[MAX_CLIENTS];
+int num_clients = 0;
+int owner_fd = -1;       
+char room_topic[256] = "Chưa có chủ đề"; 
+
+int is_valid_nickname(const char *name) {
+    int len = strlen(name);
+    if (len == 0 || len >= 50) return 0;
+    for (int i = 0; i < len; i++) {
+        if (!((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= '0' && name[i] <= '9'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void send_to_client(int fd, const char *msg) {
+    send(fd, msg, strlen(msg), 0);
+}
+
+// Hàm gửi gói tin cho phòng chat: Nếu lọc sender_fd, sẽ không gửi trùng cho người ra lệnh
+void broadcast(int sender_fd, const char *msg) {
+    for (int i = 0; i < num_clients; i++) {
+        if (clients[i].is_joined) {
+            if (sender_fd == -1 || clients[i].fd != sender_fd) {
+                send_to_client(clients[i].fd, msg);
+            }
+        }
+    }
+}
+
+void remove_client(int fd) {
+    int idx = -1;
+    for (int i = 0; i < num_clients; i++) {
+        if (clients[i].fd == fd) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx != -1) {
+        if (fd == owner_fd) {
+            owner_fd = -1;
+            for (int i = 0; i < num_clients; i++) {
+                if (clients[i].fd != fd && clients[i].is_joined) {
+                    owner_fd = clients[i].fd;
+                    char msg[100];
+                    sprintf(msg, "OP %s\n", clients[i].nickname);
+                    broadcast(-1, msg); 
+                    break;
+                }
+            }
+        }
+        for (int j = idx; j < num_clients - 1; j++) {
+            clients[j] = clients[j + 1];
+        }
+        num_clients--;
+    }
+}
+
+void process_command(int fd, char *cmd) {
+    char command[20] = {0};
+    char args[BUFFER_SIZE] = {0};
+    char *space = strchr(cmd, ' ');
+    
+    if (space == NULL) {
+        strncpy(command, cmd, sizeof(command) - 1);
+    } else {
+        *space = '\0';
+        strncpy(command, cmd, sizeof(command) - 1);
+        strncpy(args, space + 1, sizeof(args) - 1);
+        *space = ' '; 
+    }
+
+    int c_idx = -1;
+    for (int i = 0; i < num_clients; i++) {
+        if (clients[i].fd == fd) {
+            c_idx = i;
+            break;
+        }
+    }
+    if (c_idx == -1) return;
+
+    // A. XỬ LÝ CHƯA ĐĂNG NHẬP (BẮT BUỘC JOIN TRƯỚC)
+    if (!clients[c_idx].is_joined) {
+        if (strcmp(command, "JOIN") == 0) {
+            if (!is_valid_nickname(args)) {
+                send_to_client(fd, "201 INVALID NICK NAME\n");
+                return;
+            }
+            
+            int duplicate = 0;
+            for (int i = 0; i < num_clients; i++) {
+                if (clients[i].is_joined && strcmp(clients[i].nickname, args) == 0) {
+                    duplicate = 1;
+                    break;
+                }
+            }
+            
+            if (duplicate) {
+                send_to_client(fd, "200 NICKNAME IN USE\n");
+            } else {
+                strcpy(clients[c_idx].nickname, args);
+                clients[c_idx].is_joined = 1;
+                send_to_client(fd, "100 OK\n");
+                
+                if (owner_fd == -1) {
+                    owner_fd = fd;
+                }
+                
+                char join_announce[120];
+                sprintf(join_announce, "JOIN %s\n", args);
+                broadcast(fd, join_announce); 
+            }
+        } else {
+            send_to_client(fd, "201 INVALID NICK NAME\n");
+        }
+        return;
+    }
+
+    // B. ĐÃ ĐĂNG NHẬP THÀNH CÔNG
+    if (strcmp(command, "MSG") == 0) {
+        send_to_client(fd, "100 OK\n"); 
+        char broadcast_msg[BUFFER_SIZE + 100];
+        sprintf(broadcast_msg, "MSG %s %s\n", clients[c_idx].nickname, args);
+        broadcast(fd, broadcast_msg);  
+    } 
+    else if (strcmp(command, "PMSG") == 0) {
+        char target_name[50] = {0};
+        char private_msg[BUFFER_SIZE] = {0};
+        
+        char *target_space = strchr(args, ' ');
+        if (target_space == NULL) {
+            send_to_client(fd, "999 UNKNOWN ERROR\n");
+            return;
+        }
+        *target_space = '\0';
+        strncpy(target_name, args, sizeof(target_name) - 1);
+        strncpy(private_msg, target_space + 1, sizeof(private_msg) - 1);
+        *target_space = ' ';
+
+        int target_fd = -1;
+        for (int i = 0; i < num_clients; i++) {
+            if (clients[i].is_joined && strcmp(clients[i].nickname, target_name) == 0) {
+                target_fd = clients[i].fd;
+                break;
+            }
+        }
+
+        if (target_fd != -1) {
+            char pmsg_deliver[BUFFER_SIZE + 100];
+            sprintf(pmsg_deliver, "PMSG %s %s\n", clients[c_idx].nickname, private_msg);
+            send_to_client(target_fd, pmsg_deliver);
+            send_to_client(fd, "100 OK\n");
+        } else {
+            send_to_client(fd, "202 UNKNOWN NICKNAME\n");
+        }
+    } 
+    else if (strcmp(command, "OP") == 0) {
+        if (fd != owner_fd) {
+            send_to_client(fd, "203 DENIED\n");
+            return;
+        }
+
+        int target_fd = -1;
+        for (int i = 0; i < num_clients; i++) {
+            if (clients[i].is_joined && strcmp(clients[i].nickname, args) == 0) {
+                target_fd = clients[i].fd;
+                break;
+            }
+        }
+
+        if (target_fd != -1) {
+            owner_fd = target_fd; // Cập nhật ngay quyền quản trị cho chủ phòng mới
+            send_to_client(fd, "100 OK\n"); 
+            
+            char op_msg[100];
+            sprintf(op_msg, "OP %s\n", args);
+            broadcast(fd, op_msg); 
+        } else {
+            send_to_client(fd, "202 UNKNOWN NICKNAME\n");
+        }
+    } 
+    else if (strcmp(command, "KICK") == 0) {
+        if (fd != owner_fd) {
+            send_to_client(fd, "203 DENIED\n");
+            return;
+        }
+
+        int target_fd = -1;
+        for (int i = 0; i < num_clients; i++) {
+            if (clients[i].is_joined && strcmp(clients[i].nickname, args) == 0) {
+                target_fd = clients[i].fd;
+                break;
+            }
+        }
+
+        if (target_fd != -1) {
+            send_to_client(fd, "100 OK\n"); 
+            
+            char kick_announce[120];
+            sprintf(kick_announce, "KICK %s %s\n", args, clients[c_idx].nickname);
+            
+            broadcast(fd, kick_announce); 
+            send_to_client(target_fd, kick_announce); 
+            
+            usleep(20000); // Trì hoãn 20ms để socket kịp flush bản tin thông báo trước khi đóng kết nối
+            close(target_fd);
+            remove_client(target_fd);
+        } else {
+            send_to_client(fd, "202 UNKNOWN NICKNAME\n"); 
+        }
+    } 
+    else if (strcmp(command, "TOPIC") == 0) {
+        if (fd != owner_fd) {
+            send_to_client(fd, "203 DENIED\n");
+            return;
+        }
+
+        strncpy(room_topic, args, sizeof(room_topic) - 1);
+        send_to_client(fd, "100 OK\n"); 
+        
+        char topic_announce[BUFFER_SIZE];
+        sprintf(topic_announce, "TOPIC %s %s\n", clients[c_idx].nickname, room_topic);
+        broadcast(fd, topic_announce); 
+    } 
+    else if (strcmp(command, "QUIT") == 0) {
+        send_to_client(fd, "100 OK\n");
+        
+        char quit_announce[120];
+        sprintf(quit_announce, "QUIT %s\n", clients[c_idx].nickname);
+        broadcast(fd, quit_announce);
+        
+        usleep(20000); 
+        
+        close(fd);
+        remove_client(fd);
+    } 
+    else {
+        send_to_client(fd, "999 UNKNOWN ERROR\n");
+    }
+}
+
+int main() {
+    int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == -1) {
+        perror("Tạo Socket thất bại");
+        exit(1);
+    }
+
+    int opt = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(PORT);
+
+    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
+        perror("bind() thất bại");
+        exit(1);
+    }
+
+    if (listen(listener, 10) == -1) {
+        perror("listen() thất bại");
+        exit(1);
+    }
+
+    printf("HUST Chat Server đang lắng nghe trên cổng %d...\n", PORT);
+
+    fd_set fdread, fdtest;
+    FD_ZERO(&fdread);
+    FD_SET(listener, &fdread);
+
+    char tmp_buf[BUFFER_SIZE];
+
+    while (1) {
+        fdtest = fdread;
+        
+        int ret = select(FD_SETSIZE, &fdtest, NULL, NULL, NULL);
+        if (ret < 0) {
+            perror("select() thất bại");
+            break;
+        }
+
+        for (int i = 0; i < FD_SETSIZE; i++) {
+            if (FD_ISSET(i, &fdtest)) {
+                if (i == listener) {
+                    int client_fd = accept(listener, NULL, NULL);
+                    if (client_fd < FD_SETSIZE) {
+                        FD_SET(client_fd, &fdread);
+                        
+                        clients[num_clients].fd = client_fd;
+                        memset(clients[num_clients].nickname, 0, 50);
+                        clients[num_clients].is_joined = 0;
+                        memset(clients[num_clients].rx_buf, 0, BUFFER_SIZE);
+                        clients[num_clients].rx_len = 0;
+                        num_clients++;
+                    } else {
+                        close(client_fd);
+                    }
+                } 
+                else {
+                    int nbytes = recv(i, tmp_buf, sizeof(tmp_buf) - 1, 0);
+                    if (nbytes <= 0) {
+                        FD_CLR(i, &fdread);
+                        close(i);
+                        remove_client(i);
+                    } else {
+                        int c_idx = -1;
+                        for (int j = 0; j < num_clients; j++) {
+                            if (clients[j].fd == i) {
+                                c_idx = j;
+                                break;
+                            }
+                        }
+                        
+                        if (c_idx != -1) {
+                            int rx_len = clients[c_idx].rx_len;
+                            if (rx_len + nbytes < BUFFER_SIZE - 1) {
+                                memcpy(clients[c_idx].rx_buf + rx_len, tmp_buf, nbytes);
+                                clients[c_idx].rx_len += nbytes;
+                                clients[c_idx].rx_buf[clients[c_idx].rx_len] = '\0';
+                                
+                                int processed;
+                                do {
+                                    processed = 0;
+                                    for (int j = 0; j < clients[c_idx].rx_len; j++) {
+                                        if (clients[c_idx].rx_buf[j] == '\n') {
+                                            char line[BUFFER_SIZE];
+                                            int line_len = j;
+                                            memcpy(line, clients[c_idx].rx_buf, line_len);
+                                            line[line_len] = '\0';
+                                            
+                                            if (line_len > 0 && line[line_len - 1] == '\r') {
+                                                line[line_len - 1] = '\0';
+                                            }
+                                            
+                                            process_command(i, line);
+                                            
+                                            int remaining = clients[c_idx].rx_len - (j + 1);
+                                            memmove(clients[c_idx].rx_buf, clients[c_idx].rx_buf + j + 1, remaining);
+                                            clients[c_idx].rx_len = remaining;
+                                            clients[c_idx].rx_buf[remaining] = '\0';
+                                            
+                                            int alive = 0;
+                                            for(int k=0; k<num_clients; k++) {
+                                                if(clients[k].fd == i) { alive = 1; break; }
+                                            }
+                                            if (!alive) {
+                                                processed = 0;
+                                                break;
+                                            }
+                                            
+                                            processed = 1;
+                                            break; 
+                                        }
+                                    }
+                                } while (processed);
+                            } else {
+                                clients[c_idx].rx_len = 0;
+                                memset(clients[c_idx].rx_buf, 0, BUFFER_SIZE);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    close(listener);
+    return 0;
+}
